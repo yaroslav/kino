@@ -1,3 +1,22 @@
+## [Unreleased]
+
+### Fixed
+
+- A request header spelled with underscores no longer overwrites the
+  same header spelled with dashes. Both map to one Rack env key
+  (`X_Forwarded_For` and `X-Forwarded-For` are both
+  `HTTP_X_FORWARDED_FOR`) and the later line won, so behind a proxy
+  that passes underscore names through, a client could append
+  `X_Forwarded_For` and choose the address the app saw, defeating
+  per-address rate limits and logging. As in Puma, the underscore
+  spelling is now dropped whenever the dash spelling is present,
+  whichever comes first; on its own it still reaches the app under the
+  shared key. Underscore spellings of `Content-Length`, `Content-Type`
+  and `Transfer-Encoding` are always dropped, so the env never carries
+  `HTTP_CONTENT_LENGTH` or `HTTP_CONTENT_TYPE`, which Rack forbids, or
+  an `HTTP_TRANSFER_ENCODING` the connection never used. (Reported by
+  Steven Barragán Naranjo @stevenbarragan)
+
 ## [0.8.0] - 2026-11-23
 
 ### WebSockets

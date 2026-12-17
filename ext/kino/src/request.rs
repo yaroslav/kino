@@ -501,6 +501,8 @@ fn set_headers_env(ruby: &Ruby, env: RHash, s: &EnvStrings, ctx: &RequestCtx) ->
         } else {
             match s.header_names.get(name.as_str()) {
                 Some(cached) => live(*cached),
+                // No common header name has an underscore, so only uncached names need the check.
+                None if underscore_spelling_dropped(&ctx.headers, name.as_str()) => continue,
                 None => ruby.str_new(&env_strings::cgi_name(name.as_str())),
             }
         };
@@ -533,6 +535,24 @@ fn set_headers_env(ruby: &Ruby, env: RHash, s: &EnvStrings, ctx: &RequestCtx) ->
         }
     }
     Ok(())
+}
+
+/// Whether the env leaves out header `name`. A name spelled with underscores maps to the env key
+/// of its dash spelling (x_forwarded_for and x-forwarded-for are both HTTP_X_FORWARDED_FOR), so
+/// when the dash spelling came too, the underscore one is dropped: a client cannot overwrite what
+/// a proxy set, whichever line comes first. Dropped always for the framing and content headers,
+/// whose underscore spellings would land in HTTP_CONTENT_LENGTH, HTTP_CONTENT_TYPE (both outside
+/// a Rack env) and HTTP_TRANSFER_ENCODING (a framing the connection never used). Otherwise the
+/// underscore spelling reaches the app under the shared key, as under Puma.
+fn underscore_spelling_dropped(headers: &http::HeaderMap, name: &str) -> bool {
+    if !name.contains('_') {
+        return false;
+    }
+    let dashed = name.replace('_', "-");
+    matches!(
+        dashed.as_str(),
+        "content-length" | "content-type" | "transfer-encoding"
+    ) || headers.contains_key(dashed.as_str())
 }
 
 /// SERVER_NAME/SERVER_PORT/HTTP_HOST, best source first: the request

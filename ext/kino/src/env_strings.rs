@@ -614,4 +614,16 @@ mod tests {
             }
         }
     }
+
+    // The env drops an underscore spelling of a header the request also sent with dashes, and
+    // checks only names the cache misses.
+    #[test]
+    fn no_cached_header_name_has_an_underscore() {
+        for name in COMMON_HEADERS {
+            assert!(
+                !name.contains('_'),
+                "{name} would skip the underscore-spelling check"
+            );
+        }
+    }
 }
