@@ -452,7 +452,9 @@ header time (see [Intake deadlines](#intake-deadlines)), and one already
 cut off is closed instead: hyper must not serve what was cut. Each
 hand-back counts once, in one total, whatever sent it: a head outside
 the subset ([worker-loop.md](worker-loop.md#what-goes-to-hyper) lists
-it) or one httparse or the `http` crate refuse; a request read whole
+it) or one httparse or the `http` crate refuse, or one hyper answers
+with a 400 (a missing, repeated or invalid Host, or a malformed target);
+a request read whole
 while its worker runs `concurrency` requests; a retired worker's
 connection; one placed on a worker that never took it (it crashed, was
 quarantined or left its slot, or the queues closed); or one waiting idle
@@ -466,15 +468,16 @@ atomic, set from the server's inline clock, a microsecond stamp the
 ticker moves on each TICK (50 ms), so a deadline costs a load and a
 store and falls up to 50 ms either side of its mark: 15 s after the
 accept or an answer's last byte, for the next head, and 30 s after a
-body's last bytes. Each TICK the ticker reads the deadlines off every
+body's last bytes, or sooner once the body falls below 1 KiB/s on
+average past its first 30 s, as hyper's forwarder holds it. Each TICK the ticker reads the deadlines off every
 worker's list and, once it let go of the lists, shuts down the socket of
 a connection past its deadline that still waits on its client, which
 wakes its job to close it: the client reads the end, and the app never
-sees the request. One serving a request or writing an answer waits on
-no client and is looked at again 15 s on; but on a worker that leaves
-(retired, or quarantined), an answer's deadline moves on only as the
-socket takes some of it, so a client that stopped reading cannot keep
-the worker. While its worker is not quarantined, one whose client's
+sees the request. One serving a request or writing an answer is looked
+at again 15 s on: a client that took none of an answer for 30 s is cut
+off, as hyper's write timeout cuts one, and on a worker that leaves
+(retired, or quarantined), one that took nothing more by the next look,
+so a client that stopped reading cannot keep the worker. While its worker is not quarantined, one whose client's
 bytes wait unread, or whose job holds a whole request read, is passed
 over until its job reads them. A cut between the job's read of a
 request and its admission is found under the lock the request is
@@ -610,7 +613,11 @@ hyper reads it on. Only the last loses a request.
   client (hyper dropped the body: the client hung up, the connection
   broke, an h2 stream was reset) disconnects the channel, and the next
   write raises `Kino::ClientGone`, which the worker loop takes as the
-  normal end of the request.
+  normal end of the request. So does a write its client took nothing
+  of for 30 s: an h2 stream whose window stays shut fills the channel
+  with its connection alive. On the connection, a write the client
+  takes nothing of for 30 s fails, and hyper lets go of the connection
+  and the response it was writing, whole bodies included.
 - Giving up on a stream (a body that raised, a crashed worker, shutdown
   past its deadline) never waits for room in that channel: the error
   frame goes in if it fits, and either way a flag on the `Responder`
@@ -690,8 +697,9 @@ HTTP/1 or GOAWAY on h2, take nothing new—so drains converge instead
 of chasing chatty keep-alive clients) → say goodbye to every native
 WebSocket (its worker runs `on_shutdown`, then a 1001 follows, the
 sockets taking turns over a second) → drain until
-queue + in-flight reach zero and every socket's `on_close` has reached
-its worker, or the deadline passes → `close_queue` (idle workers see
+queue + in-flight reach zero, every socket's `on_close` has reached
+its worker and every response hyper still writes is out (a slow
+client's download finishes), or the deadline passes → `close_queue` (idle workers see
 Disconnected and exit; the bridges of hijacked connections that
 switched protocols close, so an app serving one on its worker reads
 EOF) → join workers (a crash they died of is not raised again) → past

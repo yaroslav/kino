@@ -9,11 +9,15 @@ module Kino
     class Request
       def call = UNIXSocket.for_fd(hijack).tap { Kino::Worker::Loop.switched(self) }
 
+      # How often a write waiting on its client under a fiber scheduler looks again, so the native
+      # side can give up on a client that stopped reading (nothing rings for one).
+      WRITE_RECHECK = 1
+
       # Up to `max` bytes of the body, nil at its end; cooperative under a fiber scheduler.
       def read_some(max) = Fiber.current_scheduler ? cooperatively { read_body_nonblock(max) } : read_body(max)
 
       # All of `chunk`, onto the response stream, the way read_some waits.
-      def write_all(chunk) = Fiber.current_scheduler ? cooperatively { write_chunk_nonblock(chunk) } : write_chunk(chunk)
+      def write_all(chunk) = Fiber.current_scheduler ? cooperatively(WRITE_RECHECK) { write_chunk_nonblock(chunk) } : write_chunk(chunk)
 
       # Off a scheduler an inline write waits a TICK at a time, so a Thread#raise reaches it here.
       def write_chunk(chunk)
@@ -24,11 +28,12 @@ module Kino
 
       # Every request's fiber shares the thread: never block it. While the client is slower than
       # the app, wait until the native side rings the descriptor it handed out.
-      # An inline request waits for its socket to take more ([:writable, fd]).
-      def cooperatively
+      # An inline request waits for its socket to take more ([:writable, fd]). A wait ends by
+      # `recheck` seconds at the latest, when given.
+      def cooperatively(recheck = nil)
         loop do
           case (step = yield)
-          when Integer then wait_until_rung(step)
+          when Integer then wait_until_rung(step, recheck)
           when Array then wait_until_writable(step.last)
           else return step
           end
@@ -37,8 +42,8 @@ module Kino
 
       # The request's descriptor, open until #waited: this IO must never close it, and is made
       # afresh each wait, as the number may change.
-      def wait_until_rung(fd)
-        IO.for_fd(fd, autoclose: false).wait_readable
+      def wait_until_rung(fd, recheck)
+        IO.for_fd(fd, autoclose: false).wait_readable(recheck)
       ensure
         waited
       end
@@ -260,7 +265,9 @@ module Kino
       # reporting round-trip. The hook is the app's only window onto
       # delivery errors (they happen after app.call returned, so no
       # middleware can see them); its own failures are logged, not raised,
-      # because nothing may escape this block and kill the worker.
+      # because nothing may escape this block and kill the worker. Nor
+      # does the report raise, whatever the error holds (Log.failure), so
+      # it cannot skip the abort or the hook.
       Log.exception(e, env)
       request.abort
       HookFire.fire(@hooks.on_error, "on_error", e, env)

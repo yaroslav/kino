@@ -104,23 +104,34 @@ mod tests {
             assert_eq!(cut_offs(&server), 1, "{what}");
         }
 
-        // A body a byte a second: never 30 s without one, 100 s in all.
-        let server = server();
-        let (client, mut conn) = loopback(&server);
-        let mut head = with_body("/up", 100, 100);
-        let body = head.split_off(head.len() - 100);
-        (&client).write_all(&head).unwrap();
-        await_bytes(&conn);
-        for (sent, byte) in body.iter().enumerate() {
-            assert!(waiting(&mut conn), "cut off at byte {sent}");
-            elapse(&server, secs(1.0));
-            (&client).write_all(&[*byte]).unwrap();
+        // A body a slice a second, never 30 s without one, 40 s in all: at the minimum rate it
+        // comes whole; a byte a second is cut off once its 30 s allowance runs out.
+        for (slice, cut_at) in [(crate::server::BODY_MIN_RATE as usize, None), (1, Some(31))] {
+            let server = server();
+            let (client, mut conn) = loopback(&server);
+            let mut head = with_body("/up", slice * 40, slice * 40);
+            let body = head.split_off(head.len() - slice * 40);
+            (&client).write_all(&head).unwrap();
             await_bytes(&conn);
+            for (second, part) in body.chunks(slice).enumerate() {
+                assert!(waiting(&mut conn), "{slice} B/s: cut off at {second} s");
+                elapse(&server, secs(1.0));
+                if cut_at == Some(second + 1) {
+                    cut_off(&server, &client, &mut conn);
+                    break;
+                }
+                (&client).write_all(part).unwrap();
+                await_bytes(&conn);
+            }
+            if cut_at.is_some() {
+                assert_eq!(cut_offs(&server), 1, "{slice} B/s");
+                continue;
+            }
+            let ctx = next_request(&mut conn);
+            assert!(body_of(&ctx) == body, "the body read is not the body sent");
+            answer(&ctx, b"stored");
+            assert_eq!(Wire::of(&client).response().2, b"stored");
         }
-        let ctx = next_request(&mut conn);
-        assert!(body_of(&ctx) == body, "the body read is not the body sent");
-        answer(&ctx, b"stored");
-        assert_eq!(Wire::of(&client).response().2, b"stored");
     }
 
     /// The app's answer to `ctx`, streamed: a head of `status` and
@@ -338,19 +349,14 @@ mod tests {
         Quarantined,
     }
 
-    /// Whether `conn`'s socket takes more now.
-    fn takes_more(conn: &InlineConn) -> bool {
-        let fd = conn.fd().expect("an open connection");
-        crate::inline::io::poll_for(fd, libc::POLLOUT, 0).is_some()
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_leaving_workers_answer_to_a_client_that_stops_reading_ends_a_header_timeout_on() {
-        // A worker that stays keeps writing the answer out for as long as
-        // its client may read it, as hyper does. One that retires, or is
-        // given up on as wedged, keeps a client that reads on, slowly, and
-        // cuts off one that took nothing more for a header timeout, so it
-        // can leave.
+    async fn an_answer_its_client_stops_reading_ends_a_write_timeout_on_or_sooner_if_its_worker_leaves(
+    ) {
+        // A worker that stays keeps writing the answer out while its client
+        // reads, however slowly, and cuts off one that took nothing for the
+        // write timeout, as hyper does. One that retires, or is given up on
+        // as wedged, cuts it off once it took nothing more for a header
+        // timeout, so it can leave.
         for leaving in [Leaving::Staying, Leaving::Retired, Leaving::Quarantined] {
             let server = inline_loop_server(2, 8);
             let slot = slot(&server, 0);
@@ -380,42 +386,45 @@ mod tests {
                     (conn.unsent() < left).then_some(())
                 });
             }
-            // Its client reads no more, and a header timeout passes over
-            // a socket that takes no more: full after the ticker's look,
-            // it was full at that look, as only a write fills it. While
-            // its client's kernel still takes more, its job writes on, as
-            // a job its scheduler wakes would: each such look sends some
-            // of the answer, so the looks end.
-            let cut = loop {
+            // Its client reads no more. While its kernel still takes more,
+            // its job writes on, as a job its scheduler wakes would: each
+            // such look sends some of the answer, so the looks end. The
+            // client is cut off once its socket was full, nothing sent, for
+            // the worker's patience: full after a look with nothing sent
+            // since, it was full at that look, as only a write fills it.
+            let patience = match leaving {
+                Leaving::Staying => crate::server::WRITE_TIMEOUT,
+                _ => crate::server::HEADER_READ_TIMEOUT,
+            };
+            let look = secs(16.0);
+            let mut quiet = Duration::ZERO;
+            while cut_offs(&server) == 0 {
+                assert!(
+                    quiet <= patience + look * 2,
+                    "{leaving:?}: kept a client that took nothing for {quiet:?}"
+                );
+                let left = conn.unsent();
                 assert!(
                     matches!(conn.next(true), Next::Writable),
                     "{leaving:?}: the answer ended"
                 );
-                elapse(&server, secs(16.0));
-                if cut_offs(&server) > 0 {
-                    break true;
+                if conn.unsent() < left {
+                    quiet = Duration::ZERO;
                 }
-                if !takes_more(&conn) {
-                    break false;
-                }
-            };
-            if leaving == Leaving::Staying {
-                assert!(!cut, "a worker that stays cut off its client");
-                let next = conn.next(true);
-                assert!(
-                    matches!(next, Next::Writable),
-                    "a worker that stays ended its answer"
-                );
-            } else {
-                assert!(cut, "{leaving:?}: kept a client that took nothing more");
-                let read = read_to_end(&client).len();
-                assert!(
-                    read < 1 << 20,
-                    "{leaving:?}: the whole answer went out: {read} bytes"
-                );
-                assert!(matches!(conn.next(true), Next::Closed));
-                assert_eq!(cut_offs(&server), 1, "{leaving:?}");
+                elapse(&server, look);
+                quiet += look;
             }
+            assert!(
+                quiet >= patience,
+                "{leaving:?}: cut off {quiet:?} after its client took the last"
+            );
+            let read = read_to_end(&client).len();
+            assert!(
+                read < 1 << 20,
+                "{leaving:?}: the whole answer went out: {read} bytes"
+            );
+            assert!(matches!(conn.next(true), Next::Closed));
+            assert_eq!(cut_offs(&server), 1, "{leaving:?}");
         }
     }
 }

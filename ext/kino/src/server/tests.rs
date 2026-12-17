@@ -490,6 +490,79 @@ async fn a_body_that_stalls_past_its_timeout_rings_the_waiting_read() {
     drop(chunks);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_body_trickled_below_the_minimum_rate_times_out_one_at_it_does_not() {
+    // A chunk a second for a minute, never silent for BODY_READ_TIMEOUT.
+    for (bytes_a_second, cut) in [(16, true), (2 * super::handle::BODY_MIN_RATE, false)] {
+        let server = TestServer::worker_loop().workers(1).build();
+        let (chunks, _pending, _conn, ctx) = admitted(&server).await;
+        let body_rx = ctx.body_rx.clone().expect("a body channel");
+        for _ in 0..60 {
+            let data = Bytes::from(vec![b'x'; bytes_a_second as usize]);
+            let _ = chunks.try_send(Ok(Frame::data(data)));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while body_rx.try_recv().is_ok() {}
+        }
+        let timed_out = Some(crate::response::BodyAbandon::TimedOut);
+        assert_eq!(
+            ctx.responder.body_abandoned() == timed_out,
+            cut,
+            "{bytes_a_second} B/s"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_write_its_client_takes_nothing_of_for_the_write_timeout_is_gone() {
+    let server = TestServer::worker_loop().workers(1).build();
+    let (chunks, pending, _conn, ctx) = admitted(&server).await;
+    drop(chunks);
+    assert!(ctx
+        .responder
+        .send_stream_head(hyper::Response::builder().status(200))
+        .expect("head"));
+    let _body = response_to(pending).await;
+
+    stalled_write(&ctx).await;
+    tokio::time::sleep(super::WRITE_TIMEOUT).await;
+    ctx.waited();
+    let late = ctx.write_nonblock(|_| Bytes::from_static(b"late"));
+    assert!(matches!(late, Err(WaitError::Gone)), "{late:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_whose_client_takes_nothing_for_the_write_timeout_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const BODY: usize = 1024 * 1024;
+    // A slice read every `pause`: under the timeout the whole body comes; past it, the
+    // connection goes before it is all sent, and the reads meet its end.
+    for (pause, whole) in [
+        (super::WRITE_TIMEOUT / 2, true),
+        (super::WRITE_TIMEOUT * 2, false),
+    ] {
+        let server = TestServer::shared_queue().build();
+        let mut client = super::testing::spawn_conn(server.clone());
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: kino.test\r\n\r\n")
+            .await
+            .expect("request sent");
+        let ctx = take_ctx(&server).await;
+        let big = hyper::Response::new(full_body(Bytes::from(vec![b'x'; BODY])));
+        assert!(ctx.responder.send_response(big));
+
+        let mut read = 0;
+        let mut slice = vec![0; 16 * 1024];
+        while read < BODY {
+            tokio::time::sleep(pause).await;
+            match client.read(&mut slice).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        assert_eq!(read >= BODY, whole, "{pause:?}: read {read} bytes");
+    }
+}
+
 #[test]
 fn a_body_cut_by_the_runtime_going_away_reads_as_interrupted() {
     let runtime = tokio::runtime::Builder::new_multi_thread()

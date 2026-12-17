@@ -15,7 +15,7 @@ module Kino
       begin
         hook.call(*args)
       rescue => e
-        Log.error("#{name} hook raised #{e.class}: #{e.message}")
+        Log.error("#{name} hook raised #{Log.describe(e)}")
       end
     end
   end

@@ -1,3 +1,69 @@
+## [Unreleased]
+
+### Changed
+
+- A request with no Host (HTTP/1.1), with two Hosts, or with an invalid
+  one (userinfo, a port that is not a number up to 65535, a comma), and
+  a request whose target is in a form its method may not use
+  (authority-form other than for CONNECT, `*` other than for OPTIONS,
+  absolute-form other than http or https) or holds a raw `{`, `}` or
+  `\` in its path or any byte past ASCII, now gets a 400 with its
+  connection closed before any worker runs, as RFC 9112 asks. Before, a
+  duplicate Host reached the app as `good.example, evil.example` and a
+  missing one fell back to the listening address, which host-based
+  routing, tenant lookup and generated links could be steered with. An
+  empty Host is still accepted, and HTTP/1.0 may still leave it out.
+  The same holds on inline connections and over HTTP/2.
+- `tls:` refuses any key but `cert:` and `key:` at boot. A `verify_mode:`
+  or `ca:` was dropped without a word, so a server meant to require
+  client certificates served every client.
+- A control plane bound past loopback (`control_bind "0.0.0.0:9293"`)
+  with no `control_token` logs a warning at boot: `/stats` and
+  `/metrics` answer anyone who can reach that port.
+
+### Fixed
+
+- A request body that ends before it is whole, its client gone partway
+  through a `Content-Length` body or sending a broken chunk, now makes
+  the app's `rack.input` read raise, as an oversize or stalled body
+  already did. Before, the read ended early as though the body were
+  complete: a `Content-Length: 20` form cut off after `amount=10` read
+  as `amount=10`, and the client could still get a 200.
+- A client that stops reading a response can no longer hold a worker or
+  its connection for good. A streamed response's write raises
+  `Kino::ClientGone` once its client has taken nothing for 30 s, which
+  the worker takes as the end of the request, also for an HTTP/2 stream
+  whose window stays shut on a live connection; and a connection whose
+  client takes none of what Kino writes for 30 s is closed, whole
+  responses, TLS and inline connections included. A client that reads
+  slowly but steadily is not affected.
+- An upload trickled in just fast enough to dodge the 30 s stall
+  timeout, a byte every few seconds, can no longer hold a worker for
+  hours. Once its first 30 s are spent, a body must average 1 KiB/s or
+  it is cut as a stalled one is, and the app's read raises. Every byte
+  that comes extends the allowance, so a slow but real upload is not
+  affected.
+- A graceful shutdown waits, up to its deadline, for responses still on
+  their way to slow clients. Before, the drain ended as soon as the last
+  request left its worker, and stopping the I/O runtime cut off a large
+  download that was still being written.
+- Exception messages are escaped in the error log: control characters
+  read `\n`, `\x1B` and the like, and bytes that are not UTF-8 read
+  `\xNN`. A message carrying client input, such as a parse error that
+  quotes the body, could forge log lines or send escape sequences to a
+  terminal, and one with invalid bytes crashed the worker thread with
+  `Encoding::CompatibilityError` before `on_error` ran. A report can no
+  longer fail, so the request is always aborted, `on_error` always
+  runs and the worker carries on. `rack.errors`, `Kino::Log` and
+  `Kino::Logger` take any string, binary included, as the Rack spec
+  allows of `rack.errors`.
+- An error building the TLS acceptor no longer quotes the private key.
+  A key whose line breaks were lost (an environment variable turning
+  them into spaces or a literal `\n`) put most of the key into the boot
+  error, and from there into logs and error trackers. The errors now
+  say what is wrong (malformed PEM, not base64, no key found, a key
+  that does not match the certificate) without the input.
+
 ## [0.8.1] - 2026-12-17
 
 ### Fixed

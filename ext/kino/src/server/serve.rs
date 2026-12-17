@@ -221,6 +221,8 @@ async fn serve_connection<I>(
 {
     let max_streams = stream_capacity(&server.config.topology);
     let mut drain = server.shutdown_tx.subscribe();
+    // Until hyper lets go: the drain waits for a response still going out.
+    let _serving = crate::counters::Counted::on(&server, |server| &server.counters.serving);
     // A count of the connection's own, moved per request: the server's, which every worker take
     // moves, stays off the I/O threads.
     let server = Arc::new(server);

@@ -33,13 +33,13 @@ module Kino
     def run
       tick while @running
     rescue => e
-      Log.error("#{@name} crashed: #{e.class}: #{e.message}")
+      Log.error("#{@name} crashed: #{Log.describe(e)}")
     end
 
     def tick
       scan
     rescue => e
-      Log.error("#{@name} tick error: #{e.class}: #{e.message}")
+      Log.error("#{@name} tick error: #{Log.describe(e)}")
     ensure
       sleep @tick
     end

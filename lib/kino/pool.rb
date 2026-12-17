@@ -163,7 +163,7 @@ module Kino
     end
 
     def replacement_failed(index, error)
-      Log.error("worker-#{index} was not given a replacement thread: #{error.class}: #{error.message}")
+      Log.error("worker-#{index} was not given a replacement thread: #{Log.describe(error)}")
     end
   end
 end

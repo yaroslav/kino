@@ -25,6 +25,22 @@ fn branded(mut response: HyperResponse) -> HyperResponse {
 /// Idle deadline between body frames, so a silent client cannot pin a worker in read_body.
 pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A client that takes none of what Kino writes for this long is gone: a streamed response's
+/// writer stops waiting on it (ClientGone), and its connection's next write fails (ConnIo), so
+/// neither a worker nor a whole answer is held by one that stopped reading.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The slowest a body may arrive on average, in bytes a second: past BODY_READ_TIMEOUT, each
+/// byte buys a client 1/BODY_MIN_RATE of a second more, so one trickling a byte now and then
+/// cannot hold a worker however short its silences.
+pub(crate) const BODY_MIN_RATE: u64 = 1024;
+
+/// How long a body that came `received` bytes in may have kept its reader waiting on the client
+/// in all: BODY_READ_TIMEOUT, then 1/BODY_MIN_RATE of a second a byte.
+pub(crate) fn body_allowance(received: u64) -> Duration {
+    BODY_READ_TIMEOUT + Duration::from_millis(received.saturating_mul(1000) / BODY_MIN_RATE)
+}
+
 /// A request counted in Counters::in_flight while this lives. hyper's borrows its connection's
 /// server, keeping the server's Arc count, which every worker take moves, off the I/O threads;
 /// an inline request's holds an Arc.
@@ -70,6 +86,8 @@ pub(super) async fn handle_request(
         (log, logged)
     });
 
+    // A malformed Host or target gets a 400 before any worker runs.
+    let malformed = crate::request_target::refusal(&parts);
     // A declared oversize body gets a 413 before any worker runs; the forwarder caps
     // chunked or lying clients, and read_body raises.
     let max_body = server.config.max_body_size as u64;
@@ -81,14 +99,16 @@ pub(super) async fn handle_request(
     // timeout and the in-flight count.
     let switching = upgrade.is_some().then(|| responder.clone());
     // No channel is a bodyless EOF.
-    let bodyless = oversize || hyper::body::Body::is_end_stream(&body);
+    let bodyless = malformed.is_some() || oversize || hyper::body::Body::is_end_stream(&body);
     let body_rx = (!bodyless).then(|| forward_body(body, &responder, max_body));
     let ctx = RequestCtx::new(parts, peer, server, responder, body_rx, upgrade);
 
     let in_flight = InFlight::enter(&**server, switching);
 
     // One exit, so the access log sees every outcome, 503s included.
-    let response = if oversize {
+    let response = if let Some(bad_request) = malformed {
+        bad_request
+    } else if oversize {
         plain_response(413, "Payload Too Large\n")
     } else if !crate::dispatch::enqueue(server, ctx).await {
         server.counters.rejected.fetch_add(1, Ordering::Relaxed);
@@ -122,17 +142,28 @@ fn forward_body(
     };
     tokio::spawn(async move {
         let mut total: u64 = 0;
+        // Time spent waiting on the client alone: a slow app blocks send_async, untimed.
+        let mut waited = Duration::ZERO;
         loop {
-            // Only the client's silence trips this; a slow app blocks send_async, untimed.
-            let frame = match tokio::time::timeout(BODY_READ_TIMEOUT, body.frame()).await {
+            let left = body_allowance(total).saturating_sub(waited);
+            let asked = tokio::time::Instant::now();
+            let frame = match tokio::time::timeout(left.min(BODY_READ_TIMEOUT), body.frame()).await
+            {
                 Ok(Some(Ok(frame))) => frame,
-                Ok(Some(Err(_))) | Ok(None) => break, // body error or clean EOF
+                Ok(None) => break, // clean EOF
+                // Cut short or framed wrong: read_body raises rather than end it cleanly.
+                Ok(Some(Err(_))) => {
+                    feed.responder
+                        .abandon_body(crate::response::BodyAbandon::Incomplete);
+                    break;
+                }
                 Err(_) => {
                     feed.responder
                         .abandon_body(crate::response::BodyAbandon::TimedOut);
                     break;
                 }
             };
+            waited += asked.elapsed();
             // Non-data frames (h2 trailers) are dropped: Rack has no trailer surface.
             if let Ok(data) = frame.into_data() {
                 total += data.len() as u64;

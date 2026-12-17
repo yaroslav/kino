@@ -44,4 +44,12 @@ RSpec.describe "TLS" do
     expect { Kino::Server.new(app, mode: :threaded, tls: {cert: TlsFixture.cert_pem}) }
       .to raise_error(ArgumentError, /cert.*key/)
   end
+
+  it "raises for tls options it does not support, naming them" do
+    app = ->(_env) { [200, {}, []] }
+    tls = TlsFixture.options[:tls].merge(verify_mode: "force_peer", ca: "ca.pem")
+
+    expect { Kino::Server.new(app, mode: :threaded, tls: tls) }
+      .to raise_error(ArgumentError, /unknown keys :verify_mode, :ca/)
+  end
 end

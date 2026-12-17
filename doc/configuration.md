@@ -135,11 +135,16 @@ fronting proxy) get a **413**; and fixed deadlines drop a client whose
 first bytes are not in 15 s after it connected (with HTTP/2, the whole
 preface; on an inline connection, the whole first head), or whose
 request head is not whole 15 s after it began, stalled TLS handshakes
-(10 s), uploads stalled mid-body (30 s), and an HTTP/2 peer that leaves
-a ping unanswered (see
-[Intake deadlines](architecture.md#intake-deadlines)). A client that
-ends its side of the connection once its request is sent is taken as
-gone, as nginx takes it.
+(10 s), uploads stalled mid-body (30 s) or slower than 1 KiB/s on
+average once their first 30 s are spent, a client that takes none of a
+response for 30 s, and an HTTP/2 peer that leaves a ping unanswered
+(see [Intake deadlines](architecture.md#intake-deadlines)). A body cut
+off by any of these, or one its client ends before it is whole, makes
+the app's `rack.input` read raise rather than come up short. A request
+with no Host (HTTP/1.1), two Hosts or an invalid one, or a target its
+method may not use, gets a **400** before any worker runs. A client
+that ends its side of the connection once its request is sent is taken
+as gone, as nginx takes it.
 
 ## Error reporting: `on_error`
 

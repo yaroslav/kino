@@ -117,7 +117,8 @@ pub fn parse_head(buf: &[u8]) -> Parsed {
 
 impl Head {
     /// Its target and headers, from a copy of the bytes `head` was parsed from, which the values
-    /// share. The http crate's own checks refuse what httparse let through.
+    /// share. The http crate's own checks refuse what httparse let through, and
+    /// request_target::acceptable what hyper's intake answers with a 400.
     pub fn parts(&self, head: &Bytes) -> Option<(http::Uri, http::HeaderMap)> {
         let uri = http::Uri::from_maybe_shared(head.slice(self.path.0..self.path.1)).ok()?;
         let mut headers = http::HeaderMap::with_capacity(self.headers.len());
@@ -126,6 +127,8 @@ impl Head {
             let value = http::HeaderValue::from_maybe_shared(head.slice(v0..v1)).ok()?;
             headers.append(name, value);
         }
-        Some((uri, headers))
+        let version = http::Version::HTTP_11;
+        crate::request_target::acceptable(version, &self.method, &uri, &headers)
+            .then_some((uri, headers))
     }
 }

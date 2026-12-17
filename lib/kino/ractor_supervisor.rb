@@ -150,7 +150,7 @@ module Kino
       begin
         supervisor << crash
       rescue TypeError, Ractor::Error
-        supervisor << crash.with(error: Error.new("#{error.class}: #{error.message}"))
+        supervisor << crash.with(error: Error.new(Log.describe(error)))
       end
       reply.receive
     ensure

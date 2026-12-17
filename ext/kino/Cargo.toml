@@ -38,7 +38,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # Either, one stream type for TCP, unix and TLS connections; already in
 # the tree via h2.
 tokio-util = { version = "0.7", default-features = false }
-rustls-pemfile = "2.2"
 # SHA-1 for the WebSocket handshake key; already in the tree via rustls.
 ring = "0.17"
 # Reads WebSocket client frames into messages; Kino writes its own frames.

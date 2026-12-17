@@ -45,23 +45,23 @@ module EchoSocket
   end
 end
 
-# An error whose report fails: reading its message raises in turn.
-class UnreportableError < StandardError
+# An error whose #message raises: its report goes out all the same.
+class UnreadableError < StandardError
   def message = raise("the error's message raised")
 end
 
-# An error whose message raises an UnreportableError.
-class DeeplyUnreportableError < StandardError
-  def message = raise(UnreportableError)
+# An error whose message raises an UnreadableError.
+class DeeplyUnreadableError < StandardError
+  def message = raise(UnreadableError)
 end
 
-# Echoes, except that "boom" raises, "unreportable" raises an
-# UnreportableError and "deeply unreportable" a DeeplyUnreportableError.
+# Echoes, except that "boom" raises, "unreadable" raises an
+# UnreadableError and "deeply unreadable" a DeeplyUnreadableError.
 module FragileSocket
   def self.on_message(ws, data)
     raise "boom from socket #{ws.id}" if data == "boom"
-    raise UnreportableError if data == "unreportable"
-    raise DeeplyUnreportableError if data == "deeply unreportable"
+    raise UnreadableError if data == "unreadable"
+    raise DeeplyUnreadableError if data == "deeply unreadable"
 
     ws.write(data)
   end

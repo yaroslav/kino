@@ -41,6 +41,16 @@ RSpec.describe "logging" do
       expect(wait_for_content(path)).to include("written from a ractor")
     end
 
+    it "writes a binary line, its bytes that are not UTF-8 as \\xNN, rather than raise" do
+      path = File.join(@dir, "binary.log")
+      device = Kino::Logger::Device.new(path)
+
+      device.write("upload \xFF\xFE\tdone\n".b)
+      device.close
+
+      expect(wait_for_content(path)).to eq("upload \\xFF\\xFE\tdone\n")
+    end
+
     it "ignores writes after close" do
       path = File.join(@dir, "closed.log")
       device = Kino::Logger::Device.new(path)

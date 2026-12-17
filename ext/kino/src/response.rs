@@ -58,9 +58,13 @@ pub fn responses_cut() -> [(&'static str, u64); Cut::ALL.len()] {
 #[repr(u8)]
 pub enum BodyAbandon {
     Oversize = 1,
+    /// The client went silent, or sent slower than BODY_MIN_RATE on average.
     TimedOut = 2,
     /// The forwarder went with the runtime mid-body (shutdown).
     Interrupted = 3,
+    /// hyper ended it in an error: the client left before the body was whole, or framed it
+    /// wrong (a bad chunk).
+    Incomplete = 4,
 }
 
 impl TryFrom<u8> for BodyAbandon {
@@ -71,6 +75,7 @@ impl TryFrom<u8> for BodyAbandon {
             1 => Ok(BodyAbandon::Oversize),
             2 => Ok(BodyAbandon::TimedOut),
             3 => Ok(BodyAbandon::Interrupted),
+            4 => Ok(BodyAbandon::Incomplete),
             none => Err(none),
         }
     }

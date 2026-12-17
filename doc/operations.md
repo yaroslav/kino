@@ -84,7 +84,8 @@ server that serves none), listed with their `/metrics` series in
 - `GET /live`—`200` whenever the process is alive: the liveness probe.
 
 `control_token "..."` puts `/stats` and `/metrics` behind
-`Authorization: Bearer`; the probes stay open.
+`Authorization: Bearer`; the probes stay open. A `control_bind` past
+loopback with no token logs a warning at boot.
 
 ## Logging
 
@@ -175,6 +176,13 @@ kino[4213] worker-2: 500 GET /boom · RuntimeError: kaboom (app.rb:12:in 'explod
     /usr/lib/ruby/gems/4.0.0/gems/rack-3.2.7/lib/rack/builder.rb:...
     … 38 more
 ```
+
+The report is one log line per frame whatever the error holds: control
+characters in its message, class or request line read `\n`, `\x1B` and
+the like, and bytes that are not UTF-8 read `\xNN`, so a client's input
+in an error message can neither forge a line nor drive a terminal. A
+`rack.errors` write takes any string the same way, its bytes escaped
+only where they are not UTF-8.
 
 Hooks can log through the same channel with `Kino::Log.info`, `.warn`,
 and `.error`; it is safe inside worker ractors.

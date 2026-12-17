@@ -157,5 +157,60 @@ RSpec.describe "error visibility" do
       expect(log).to match(%r{500 GET / · RuntimeError: kaput with backtrace \(spec/error_visibility_spec\.rb:\d+})
       expect(log).to match(%r{^    spec/error_visibility_spec\.rb:\d+:in })
     end
+
+    each_mode do |mode|
+      it "keeps an error message the client wrote to one line, its control characters escaped" do
+        # The body ends up in the message, as in Rack's own parse errors.
+        echoing = Ractor.shareable_proc { |env| raise ArgumentError, "invalid: #{env["rack.input"].read}" }
+        forged = "name=%zz\n2026-12-17 12:00:00 +0700 ← 200 GET /admin  0.1ms\e[2J"
+
+        log = capture_native_stderr do
+          with_server(echoing, mode: mode) do |host, port|
+            response = Net::HTTP.post(URI("http://#{host}:#{port}/"), forged, "content-type" => "text/plain")
+            expect(response.code).to eq("500")
+          end
+        end
+
+        expect(log).to include('500 POST / · ArgumentError: invalid: name=%zz\n2026-12-17 12:00:00 +0700 ' \
+          '← 200 GET /admin  0.1ms\x1B[2J (spec/error_visibility_spec.rb:')
+        expect(log).not_to include("\e")
+        expect(log.lines.grep(/\A2026/)).to be_empty, "a line forged by the client: #{log}"
+      end
+
+      it "reports an error whose message is binary, then hands it to on_error" do
+        reports = self.reports.port
+        on_error = Ractor.shareable_proc { |error, _env| reports << error.message }
+        binary = Ractor.shareable_proc { |_env| raise "bad byte \xFF".b }
+
+        log = capture_native_stderr do
+          with_server(binary, mode: mode, on_error: on_error) do |host, port|
+            expect(Net::HTTP.get_response(host, "/", port).code).to eq("500")
+            expect(self.reports.next(awaiting: "on_error")).to eq("bad byte \xFF".b)
+          end
+        end
+
+        expect(log).to include('500 GET / · RuntimeError: bad byte \xFF (spec/error_visibility_spec.rb:')
+        expect(log).not_to include("crashed")
+      end
+    end
+  end
+
+  describe "rack.errors" do
+    each_mode do |mode|
+      it "writes any string: bytes that are not UTF-8 as \\xNN, control characters as given" do
+        app = Ractor.shareable_proc do |env|
+          env["rack.errors"].write("tab\there \xFF\xFE\n".b)
+          [200, {"content-type" => "text/plain"}, ["ok"]]
+        end
+
+        log = capture_native_stderr do
+          with_server(app, mode: mode) do |host, port|
+            expect(Net::HTTP.get_response(host, "/", port).code).to eq("200")
+          end
+        end
+
+        expect(log).to include("tab\there \\xFF\\xFE\n")
+      end
+    end
   end
 end
