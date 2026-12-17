@@ -182,6 +182,31 @@ RSpec.describe "graceful shutdown" do
       end
     end
 
+    it "lets a slow reader download the whole of a response already handed over before it stops" do
+      size = 5_000_000
+      big = Ractor.shareable_proc { |_env| [200, {"content-type" => "text/plain"}, ["x" * size]] }
+      with_server(big, mode: mode) do |_host, port, server|
+        socket = narrow_connection(port)
+        socket.write("GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        status, headers = HttpResponse.head(socket)
+        wait_for("the response handed over") { server.stats[:in_flight].zero? }
+        stopping = Thread.new { server.shutdown(timeout: 10) }
+        wait_for("the shutdown to stop accepting") { refuses_connections?(port) }
+
+        body = +"".b
+        while body.bytesize < size && (chunk = socket.read(64 * 1024))
+          body << chunk
+          sleep 0.005
+        end
+
+        expect([status, headers["content-length"]]).to eq(["HTTP/1.1 200 OK", size.to_s])
+        expect(body.bytesize).to eq(size), "the drain cut the download at #{body.bytesize} bytes"
+        expect(stopping.join(10)).to eq(stopping)
+      ensure
+        socket&.close
+      end
+    end
+
     it "keeps serving, scaling included, after a shutdown that fails before it stops accepting" do
       boot(mode, slow_app, max_workers: 2) do |server, dir|
         # The shutdown fails at its first step, before anything stopped.

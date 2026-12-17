@@ -127,6 +127,10 @@ pub struct ServerInner {
 #[derive(Default)]
 pub struct Counters {
     pub in_flight: AtomicUsize,
+    /// Connections hyper serves: a response still going out after its request left in_flight
+    /// keeps its connection here until it ends, so a drain waits for it. An upgraded one leaves
+    /// as hyper lets go of it.
+    pub serving: AtomicUsize,
     /// Requests handed to workers, and 503s (queue full, or draining).
     pub served: AtomicU64,
     pub rejected: AtomicU64,

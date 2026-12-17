@@ -98,6 +98,31 @@ RSpec.describe "HTTP basics" do
     end
   end
 
+  each_mode do |mode|
+    it "raises in the app reading a body its client cut short, never handing the part over as whole" do
+      read_body = Ractor.shareable_proc do |env|
+        [200, {"content-type" => "text/plain"}, ["read #{env["rack.input"].read.bytesize}"]]
+      end
+
+      log = capture_native_stderr do
+        with_server(read_body, mode: mode) do |_host, port|
+          socket = client_socket(port)
+          socket.write("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 20\r\n\r\namount=10")
+          socket.close_write
+          answer = begin
+            socket.read
+          rescue Errno::ECONNRESET
+            ""
+          end
+          socket.close
+
+          expect(answer).not_to include("read 9")
+        end
+      end
+      expect(log).to include("request body ended before it was complete")
+    end
+  end
+
   it "interns low-cardinality header values as frozen strings" do
     echo = lambda do |env|
       ua = env["HTTP_USER_AGENT"]

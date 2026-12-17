@@ -59,11 +59,16 @@ pub fn close_bridges(_ruby: &Ruby, server_id: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// What a drain waits on: [queued, in_flight, sockets still owed their on_close].
-pub fn queue_stats(server_id: u64) -> (usize, usize, usize) {
-    registry::try_get(server_id).map_or((0, 0, 0), |server| {
+/// What a drain waits on: [queued, in_flight, sockets still owed their on_close, connections
+/// hyper still serves (a response going out)]. A hijacked connection's bridge is not waited on
+/// here: it may hold its connection until close_bridges answers it.
+pub fn queue_stats(server_id: u64) -> (usize, usize, usize, usize) {
+    registry::try_get(server_id).map_or((0, 0, 0, 0), |server| {
         let in_flight = server.counters.in_flight.load(Ordering::Relaxed);
-        (server.queued(), in_flight, server.open_sockets())
+        let serving = server.counters.serving.load(Ordering::Relaxed);
+        let bridged = server.bridges_running.load(Ordering::Relaxed);
+        let serving = serving.saturating_sub(bridged);
+        (server.queued(), in_flight, server.open_sockets(), serving)
     })
 }
 

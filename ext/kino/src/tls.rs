@@ -1,41 +1,71 @@
 //! rustls acceptor construction. Cert/key inputs are either file paths or
 //! inline PEM (detected by the `-----BEGIN` marker), so test fixtures never
-//! need temp files.
+//! need temp files. Errors never echo the key input: it may be key material
+//! that lost its BEGIN line, or whose line breaks did.
 
-use std::io::BufReader;
 use std::sync::Arc;
 
+use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::{Error, InconsistentKeys, ServerConfig};
 use tokio_rustls::TlsAcceptor;
 
-fn pem_bytes(input: &str) -> Result<Vec<u8>, String> {
+/// `input` itself when it is inline PEM, else the file it names; `what`
+/// is what the error calls it.
+fn pem_bytes(input: &str, what: &str) -> Result<Vec<u8>, String> {
     if input.contains("-----BEGIN") {
-        Ok(input.as_bytes().to_vec())
-    } else {
-        std::fs::read(input).map_err(|e| format!("cannot read {input}: {e}"))
+        return Ok(input.as_bytes().to_vec());
+    }
+    std::fs::read(input).map_err(|e| {
+        format!("{what} is neither inline PEM (no -----BEGIN line) nor a readable file: {e}")
+    })
+}
+
+/// What is wrong with a PEM, minus the payload pki-types attaches: the line
+/// or label at fault, which is the whole PEM once its line breaks are gone.
+fn malformed(what: &str, error: pem::Error) -> String {
+    match error {
+        pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => format!(
+            "{what} PEM is malformed (a BEGIN or END line is missing or broken); check its \
+             line breaks, which an environment variable often turns into spaces or literal \\n"
+        ),
+        pem::Error::Base64Decode(_) => format!("{what} PEM is not valid base64"),
+        _ => format!("{what} PEM is invalid"),
     }
 }
 
 pub fn build_acceptor(cert: &str, key: &str, http2: bool) -> Result<TlsAcceptor, String> {
-    let cert_pem = pem_bytes(cert)?;
-    let key_pem = pem_bytes(key)?;
-
-    let certs: Vec<CertificateDer> = rustls_pemfile::certs(&mut BufReader::new(&cert_pem[..]))
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("invalid certificate PEM: {e}"))?;
+    // A certificate is public, so its path is named; one with a line break
+    // is a PEM body that lost its BEGIN line, not a path.
+    let cert_name = if cert.contains('\n') {
+        "certificate".to_string()
+    } else {
+        format!("certificate {cert}")
+    };
+    let cert_pem = pem_bytes(cert, &cert_name)?;
+    let certs = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| malformed("certificate", e))?;
     if certs.is_empty() {
         return Err("no certificates found in PEM".to_string());
     }
 
-    let key: PrivateKeyDer = rustls_pemfile::private_key(&mut BufReader::new(&key_pem[..]))
-        .map_err(|e| format!("invalid private key PEM: {e}"))?
-        .ok_or_else(|| "no private key found in PEM".to_string())?;
+    let key_pem = pem_bytes(key, "private key")?;
+    // The first RSA (PKCS#1), EC (SEC1) or PKCS#8 key; other sections are skipped.
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => "no private key found in PEM".to_string(),
+        e => malformed("private key", e),
+    })?;
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS config rejected: {e}"))?;
+        .map_err(|e| match e {
+            Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+                "private key does not match the certificate".to_string()
+            }
+            e => format!("TLS config rejected: {e}"),
+        })?;
     // Preference order matters: h2 first, so an HTTP/2-capable client
     // negotiates it; a client offering only http/1.1 still matches.
     config.alpn_protocols = if http2 {
@@ -145,20 +175,59 @@ mod tests {
     use super::build_acceptor;
     use super::testing::{acceptor, connector, localhost, CERT, KEY};
 
+    /// A valid SEC1 key that is not the fixture cert's.
+    const OTHER_KEY: &str = "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIOo6jBlr2AI7At4MDDNyTBGuZzs2/bINDFtVnmzonWyPoAoGCCqGSM49
+AwEHoUQDQgAEA+JQ27MClKLKlHBUJBnvhE/oTs/Rprte86+rzrZpPhG42OvYEcFi
+NktSlOBj7ixDNRPkse9jwErqywFM7TJUOg==
+-----END EC PRIVATE KEY-----";
+
+    const KEY_PATH: &str = "/nonexistent/key.pem";
+
+    /// Whether `error` holds 16 bytes in a row of a key's base64 lines or path,
+    /// as text or as the decimal list a pki-types error debug-prints them as.
+    fn echoes_a_key(error: &str) -> bool {
+        [KEY, OTHER_KEY, KEY_PATH]
+            .iter()
+            .flat_map(|key| key.lines().filter(|line| !line.starts_with("-----")))
+            .flat_map(|line| line.as_bytes().windows(16))
+            .any(|run| {
+                let listed = format!("{run:?}");
+                error.contains(std::str::from_utf8(run).expect("ASCII"))
+                    || error.contains(listed.trim_matches(['[', ']']))
+            })
+    }
+
+    /// Every refusal names its problem, and none echoes key input: a key
+    /// whose line breaks became spaces or literal `\n` is one PEM line, and a
+    /// bare base64 body (no BEGIN line) is read as a path.
     #[test]
-    fn pem_that_cannot_make_an_acceptor_is_refused_saying_why() {
+    fn pem_that_cannot_make_an_acceptor_is_refused_saying_why_without_echoing_the_key() {
         let garbage = "-----BEGIN PRIVATE KEY-----\ngarbage\n-----END PRIVATE KEY-----";
+        let spaced = KEY.replace('\n', " ");
+        let escaped = KEY.replace('\n', "\\n");
+        let bare = KEY
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect::<Vec<_>>()
+            .join("\n");
         #[rustfmt::skip] // One row per refused cert and key.
         let refused = [
-            ("/nonexistent/cert.pem", "/nonexistent/key.pem", "cannot read"),
+            ("/nonexistent/cert.pem", KEY_PATH, "certificate /nonexistent/cert.pem is neither"),
+            (CERT, KEY_PATH, "private key is neither inline PEM"),
             (KEY, KEY, "no certificates found"),
             (CERT, CERT, "no private key found"),
             (CERT, garbage, "TLS config rejected"),
+            (CERT, &spaced, "private key PEM is malformed"),
+            (CERT, &escaped, "private key PEM is malformed"),
+            (CERT, &bare, "private key is neither inline PEM"),
+            (CERT, OTHER_KEY, "private key does not match the certificate"),
         ];
         for (cert, key, says) in refused {
             let error = build_acceptor(cert, key, true).err();
             let error = error.unwrap_or_else(|| panic!("{says}: built"));
             assert!(error.contains(says), "{says}: {error}");
+            assert!(!echoes_a_key(&error), "{says}: echoes the key: {error}");
         }
     }
 

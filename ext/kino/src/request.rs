@@ -76,6 +76,9 @@ pub struct Waits {
     opened: Cell<bool>,
     out: Cell<u32>,
     closing: Cell<bool>,
+    /// Since when a write has found the stream full: WRITE_TIMEOUT on, its client is gone. Tokio's
+    /// clock, which is std's off a runtime (a worker), and a paused one's in tests.
+    stalled: Cell<Option<tokio::time::Instant>>,
 }
 
 /// One step under a fiber scheduler: done, or the descriptor to wait on before the next.
@@ -228,16 +231,23 @@ impl RequestCtx {
                     return Some(false);
                 }
                 if sender.is_full() {
-                    // As a blocking write's wait: a stream given up while
-                    // its client stalls never drains.
-                    return self.responder.stream_cut().then_some(false);
+                    // As a blocking write's wait: a stream given up while its client stalls
+                    // never drains, and a client that took nothing for WRITE_TIMEOUT is gone.
+                    let now = tokio::time::Instant::now();
+                    let since = self.waits.stalled.get().unwrap_or(now);
+                    self.waits.stalled.set(Some(since));
+                    let stalled = now - since >= crate::server::WRITE_TIMEOUT;
+                    return (stalled || self.responder.stream_cut()).then_some(false);
                 }
                 let next = frame.take().unwrap_or_else(|| {
                     let make = make.take().expect("bytes made once");
                     Ok(BodyFrame::data(make(pin_slab)))
                 });
                 match sender.try_send(next) {
-                    Ok(()) => Some(true),
+                    Ok(()) => {
+                        self.waits.stalled.set(None);
+                        Some(true)
+                    }
                     Err(flume::TrySendError::Disconnected(_)) => Some(false),
                     Err(flume::TrySendError::Full(back)) => {
                         frame = Some(back);
@@ -602,13 +612,14 @@ fn body_possible(ctx: &RequestCtx) -> bool {
 }
 
 /// The body channel disconnected: a clean EOF, unless the forwarder
-/// abandoned the body (too large, or the client stalled).
+/// abandoned the body (too large, too slow, or cut short).
 fn body_ended(ruby: &Ruby, ctx: &RequestCtx) -> Result<(), Error> {
     use crate::response::BodyAbandon;
     let why = match ctx.responder.body_abandoned() {
         None => return Ok(()),
         Some(BodyAbandon::Oversize) => "Kino: request body exceeded max_body_size",
         Some(BodyAbandon::TimedOut) => "Kino: request body read timed out",
+        Some(BodyAbandon::Incomplete) => "Kino: request body ended before it was complete",
         Some(BodyAbandon::Interrupted) => INTERRUPTED,
     };
     Err(runtime_error(ruby, why))
@@ -871,8 +882,8 @@ impl Request {
         sent.map_err(|e| invalid_response(ruby, e))
     }
 
-    /// One body chunk. Blocks (GVL released) when the client is slower than
-    /// client is gone or Kino gave the stream up.
+    /// One body chunk. Blocks (GVL released) while the client is slower than the app; raises once
+    /// the client is gone (it left, or took nothing for WRITE_TIMEOUT) or Kino gave the stream up.
     /// False once the chunk is on its way. An inline write waits a TICK at most for its socket,
     /// then returns true to be made again, so a pending Thread#raise reaches the thread in Ruby.
     pub fn write_chunk(ruby: &Ruby, rb_self: &Request, chunk: RString) -> Result<bool, Error> {
@@ -893,12 +904,19 @@ impl Request {
         };
         let bytes = body_bytes(&ctx.pin_slab, chunk);
         let mut pending = Some(Ok(BodyFrame::data(bytes)));
+        let asked = tokio::time::Instant::now();
 
         let outcome = block_on(&ctx.slot, || {
             let frame = pending.take().expect("frame consumed twice");
             match sender.send_timeout(frame, crate::queue::TICK) {
                 Ok(()) => Some(true),
                 Err(flume::SendTimeoutError::Timeout(_)) if ctx.responder.stream_cut() => {
+                    Some(false)
+                }
+                // Its client took nothing for WRITE_TIMEOUT: gone, as one that left.
+                Err(flume::SendTimeoutError::Timeout(_))
+                    if asked.elapsed() >= crate::server::WRITE_TIMEOUT =>
+                {
                     Some(false)
                 }
                 Err(flume::SendTimeoutError::Timeout(frame)) => {

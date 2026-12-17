@@ -23,7 +23,9 @@ use accept::accept_loop;
 pub(crate) use accept::UNIX_PEER;
 pub(crate) use accept::{next_accept, Accepted, AsyncListener, Conn, Held, Peer, StdConn};
 pub use config::{ServerConfig, Topology};
-pub(crate) use handle::{InFlight, BODY_READ_TIMEOUT};
+#[cfg(test)]
+pub(crate) use handle::BODY_MIN_RATE;
+pub(crate) use handle::{body_allowance, InFlight, BODY_READ_TIMEOUT, WRITE_TIMEOUT};
 pub(crate) use intake::{recv_now, HEADER_READ_TIMEOUT};
 pub use natives::*;
 #[cfg(test)]

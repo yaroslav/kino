@@ -303,16 +303,13 @@ module Kino
         @worker.ring if @waiting
       end
 
-      # A failed report must not end the job either; its socket is dropped all the same, as a crash.
+      # Whatever escapes an event must not end the job either; its socket is dropped all the same,
+      # as a crash.
       def run_event(item)
         @serving.dispatch(item)
       rescue => e
         Native.ws_fail(item.first) if item.is_a?(Array)
-        begin
-          Log.failure("worker_loop event", e)
-        rescue
-          Log.error("worker_loop event · #{e.class} (its report failed too)")
-        end
+        Log.failure("worker_loop event", e)
       end
     end
   end

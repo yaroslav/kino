@@ -631,18 +631,20 @@ RSpec.describe "worker_loop" do
           worker.serve(concurrency: 1) do |job|
             task.async do
               job.call
-            rescue => e
+            rescue Exception => e # rubocop:disable Lint/RescueException -- a stack overflow is no StandardError
               reports << e.message
             end
           end
         end
       end
-      # Its failure report raises: the error escapes Kino's own rescue.
-      app = Ractor.shareable_proc { |env| (env["PATH_INFO"] == "/fail") ? raise(UnreportableError) : LOOP_APP.call(env) }
+      # No StandardError: the error escapes Kino's own rescue.
+      app = Ractor.shareable_proc do |env|
+        (env["PATH_INFO"] == "/fail") ? raise(SystemStackError, "stack level too deep") : LOOP_APP.call(env)
+      end
 
       start_loop_server(app, mode: mode, worker_loop: worker_loop) do |port|
         expect(get(port, "/fail")).to eq("Internal Server Error\n")
-        expect(self.reports.next(awaiting: "the job's failure")).to eq("the error's message raised")
+        expect(self.reports.next(awaiting: "the job's failure")).to eq("stack level too deep")
 
         expect(get(port, "/hello")).to eq("hello")
       end
@@ -845,13 +847,13 @@ RSpec.describe "worker_loop" do
           wakes = self.wakes
           crashes = server.stats[:websockets][:closed][:crash]
           steady = connect(port)
-          # Each socket whose callback raised is dropped as a crash, its
-          # failure reported or not: one each, as a drop races the
-          # messages behind it.
-          fragile = %w[boom unreportable deeply\ unreportable].map do |message|
+          # Each socket whose callback raised is reported and dropped as a
+          # crash, its error's message readable or not: one each, as a drop
+          # races the messages behind it.
+          fragile = %w[boom unreadable deeply\ unreadable].map do |message|
             connect(port).tap { |client| client.send_text(message) }
           end
-          expect(self.reports.next(awaiting: "on_error")).to eq("on_message")
+          expect(Array.new(3) { self.reports.next(awaiting: "on_error") }).to eq(%w[on_message] * 3)
           wakes << :wake
           expect(self.reports.next(awaiting: "on_error")).to eq("on_wake")
 
@@ -862,8 +864,9 @@ RSpec.describe "worker_loop" do
         end
       end
 
-      expect(log).to include("the error's message raised", "worker_loop event · UnreportableError (its report failed too)",
-        "on_message · RuntimeError: boom", "on_wake hook · RuntimeError: wake hook failed")
+      expect(log).to include("on_message · RuntimeError: boom", "on_message · UnreadableError (its message raised RuntimeError)",
+        "on_message · DeeplyUnreadableError (its message raised UnreadableError)",
+        "on_wake hook · RuntimeError: wake hook failed")
     end
 
     [:full_hijack, :partial_hijack, :streaming_body].each do |kind|

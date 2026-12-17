@@ -512,6 +512,12 @@ fn corpus() -> Vec<Row> {
         row("a head of 16 KiB and a byte", past_cap.clone()).handed_back("too_large"),
         row("a slow head past 16 KiB", past_cap).pieces(1024, Duration::from_millis(2)).handed_back("too_large"),
         row("absolute-form", get("http://x.test/a?b=1", "")).handed_back("target"),
+        // hyper answers a 400 and ends the connection: request_target refuses the head.
+        row("no Host", "GET / HTTP/1.1\r\n\r\n").handed_back("host"),
+        row("two Hosts", get("/", "host: y\r\n")).handed_back("host"),
+        row("a Host with userinfo", "GET / HTTP/1.1\r\nhost: a@b\r\n\r\n").handed_back("host"),
+        row("a raw brace in the path", get("/{x}", "")).handed_back("target"),
+        row("a byte past ASCII in the query", get("/?q=caf\u{e9}", "")).handed_back("target"),
         row("expect: 100-continue", "POST /up HTTP/1.1\r\nhost: x\r\nexpect: 100-continue\r\ncontent-length: 5\r\n\r\nhello").handed_back("expect"),
         row("upgrade", get("/", "upgrade: websocket\r\n")).handed_back("upgrade"),
         // hyper answers a CONNECT with no body and ends the connection:

@@ -119,6 +119,15 @@ RSpec.describe "control plane" do
       end
     end
 
+    it "warns at boot that a control bind past loopback with no token serves its data to anyone" do
+      warning = %r{control endpoints \(/stats, /metrics\) on 0\.0\.0\.0:\d+ are open to anyone who can reach that address; set control_token}
+      logs = [["0.0.0.0:0"], ["127.0.0.1:0"], ["0.0.0.0:0", "s3cret"]].map do |bind, token|
+        capture_native_stderr { with_server(ok_app, control_bind: bind, control_token: token) {} }
+      end
+
+      expect(logs.map { |log| log.match?(warning) }).to eq([true, false, false]), logs.join
+    end
+
     it "treats an empty control_token as auth off, uniformly" do
       with_server(ok_app, control_bind: "127.0.0.1:0", control_token: "") do |_h, _p, server|
         expect(control_get(server.control_port, "/stats").code).to eq("200")

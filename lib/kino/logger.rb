@@ -34,11 +34,12 @@ module Kino
         freeze
       end
 
-      # Queue one formatted line on the async sink; never blocks.
+      # Queue one formatted line on the async sink; never blocks. Any String goes: bytes that are
+      # not UTF-8 read `\xNN` (Log.utf8).
       # @param message [String]
       # @return [void]
       def write(message)
-        Native.log_device_write(@id, message.to_s)
+        Native.log_device_write(@id, Log.utf8(message))
       end
 
       # Close the device: the flusher drains its queue and exits. Writes

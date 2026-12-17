@@ -42,7 +42,7 @@ module Kino
         if @streak == 1
           Log.failure(quick + respawning(respawn), cause)
         else
-          Log.error("#{quick} again, #{@streak} times in a row (#{cause.class}: #{cause.message})" +
+          Log.error("#{quick} again, #{@streak} times in a row (#{Log.describe(cause)})" +
             respawning(respawn))
         end
       end

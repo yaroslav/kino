@@ -1,5 +1,6 @@
 //! Accepting connections: the listeners, what a connection holds, and the accept loop's backoff.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
@@ -141,11 +142,16 @@ impl Held {
 }
 
 /// The stream with what it holds, through hyper and past an upgrade: `prefix`, read off it before
-/// hyper, is read first.
+/// hyper, is read first. A write its client takes nothing of for WRITE_TIMEOUT fails, so hyper
+/// lets go of the connection and what it was writing.
 pub(super) struct ConnIo<I> {
     io: I,
     _held: Held,
     prefix: Bytes,
+    /// Armed while a write waits on the client; any progress disarms it.
+    stall: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// The last write waited: a flush done meanwhile is no progress (a TCP flush always is).
+    write_waits: bool,
 }
 
 impl<I> ConnIo<I> {
@@ -154,7 +160,41 @@ impl<I> ConnIo<I> {
             io,
             _held: held,
             prefix,
+            stall: None,
+            write_waits: false,
         }
+    }
+
+    /// `polled`, a write's poll (`write`) or a flush's or shutdown's, unless its client has taken
+    /// nothing for WRITE_TIMEOUT: then a TimedOut error. Progress is a write done, or a flush done
+    /// while no write waits (TLS sending what it buffered). Only a poll that waits arms the
+    /// timer, so the common write costs nothing.
+    fn unless_stalled<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: bool,
+        polled: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if write {
+            self.write_waits = polled.is_pending();
+        }
+        if polled.is_ready() {
+            if !self.write_waits {
+                self.stall = None;
+            }
+            return polled;
+        }
+        let stall = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(super::WRITE_TIMEOUT)));
+        if stall.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.stall = None;
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the client took nothing for the write timeout",
+        )))
     }
 
     /// Only a connection whose first bytes were read before hyper (handed back, or sniffed after
@@ -187,7 +227,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ConnIo<I> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.unless_stalled(cx, true, polled)
     }
 
     fn poll_write_vectored(
@@ -195,7 +237,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ConnIo<I> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.unless_stalled(cx, true, polled)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -203,11 +247,15 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ConnIo<I> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_flush(cx);
+        this.unless_stalled(cx, false, polled)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_shutdown(cx);
+        this.unless_stalled(cx, false, polled)
     }
 }
 

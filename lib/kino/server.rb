@@ -125,6 +125,7 @@ module Kino
       # lifetime so in-flight buffers survive even a worker ractor crash.
       @pin_keeper = Native.pin_keeper(@id)
       warn_scheduler_cap if @mode == :ractor
+      warn_open_control
       @pool = ((@mode == :ractor) ? RactorSupervisor : ThreadedPool).new(@id, @app, workers: @workers,
         threads: @threads, batch: @batch, hooks: @worker_hooks, on_worker_exit: @on_worker_exit).start
       start_quarantine_monitor if @quarantine_timeout_ms
@@ -276,11 +277,12 @@ module Kino
       # is left of the drain. Seconds as they are: a deadline may be infinite.
       Native.ws_leave_all(@id, deadline - Kino.monotonic)
 
-      # Drain: wait for queued + in-flight to reach zero, bounded by deadline.
-      # A socket counts until its on_close is with its worker; hijacked connections close below.
+      # Drain: wait for queued + in-flight to reach zero, and for the responses still going out
+      # to finish, bounded by deadline. A socket counts until its on_close is with its worker;
+      # hijacked connections close below.
       until Kino.monotonic >= deadline
-        queued, in_flight, sockets = Native.queue_stats(@id)
-        break if queued.zero? && in_flight.zero? && sockets.zero?
+        queued, in_flight, sockets, serving = Native.queue_stats(@id)
+        break if queued.zero? && in_flight.zero? && sockets.zero? && serving.zero?
 
         sleep 0.01
       end
@@ -426,6 +428,30 @@ module Kino
         "Ruby code at once; set RUBY_MAX_CPU=#{@max_workers} for CPU-bound apps")
     end
 
+    # A control plane past loopback with no token answers /stats and /metrics to whoever
+    # reaches it, which a bind like 0.0.0.0 does not make plain. The token stays optional (a
+    # private network may need none), so this only warns. A unix socket's file mode guards it.
+    def warn_open_control
+      return if @control_token || @control_bind.nil? || @control_bind.start_with?("unix://")
+
+      host = @control_bind.rpartition(":").first
+      return if loopback?(host)
+
+      Log.warn("control endpoints (/stats, /metrics) on #{host}:#{@control_port} are open to anyone who can " \
+        "reach that address; set control_token")
+    end
+
+    # localhost, 127.0.0.0/8 or ::1 (bracketed or not, IPv4-mapped included); a name is taken
+    # for what it says, not resolved.
+    def loopback?(host)
+      return true if host.casecmp?("localhost")
+
+      require "ipaddr"
+      IPAddr.new(host).loopback?
+    rescue IPAddr::Error
+      false
+    end
+
     # Threads are not limited by RUBY_MAX_CPU, ractors are.
     def default_workers
       cpus = Kino.available_parallelism
@@ -443,6 +469,12 @@ module Kino
       return nil if tls.nil?
       unless tls.is_a?(Hash) && tls[:cert] && tls[:key]
         raise ArgumentError, "tls: expects { cert:, key: } (file paths or inline PEM)"
+      end
+      # Refused, not dropped: a dropped verify_mode: would serve clients it was meant to turn away.
+      unknown = tls.keys - %i[cert key]
+      unless unknown.empty?
+        raise ArgumentError, "tls: unknown key#{"s" if unknown.size > 1} #{unknown.map(&:inspect).join(", ")} " \
+          "(it takes only cert: and key:; Kino does not verify client certificates)"
       end
 
       {cert: String(tls[:cert]), key: String(tls[:key])}

@@ -25,6 +25,7 @@ mod pin;
 mod queue;
 mod registry;
 mod request;
+mod request_target;
 mod response;
 mod server;
 mod shared_gvl;

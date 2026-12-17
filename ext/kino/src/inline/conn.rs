@@ -18,7 +18,9 @@ use crate::access_log::Logged;
 use crate::registry::{BoxedCtx, ServerInner};
 use crate::request::RequestCtx;
 use crate::response::{Cut, Responder};
-use crate::server::{Held, InFlight, Peer, StdConn, BODY_READ_TIMEOUT, HEADER_READ_TIMEOUT};
+use crate::server::{
+    body_allowance, Held, InFlight, Peer, StdConn, BODY_READ_TIMEOUT, HEADER_READ_TIMEOUT,
+};
 use crate::slot::WorkerSlot;
 
 /// A plain TCP or unix connection served inline, owned by its worker's job.
@@ -28,6 +30,9 @@ pub struct InlineConn {
     buf: Box<[u8]>,
     len: usize,
     pending: Option<Head>,
+    /// On the inline clock, when the pending head's body began: the body's allowance
+    /// (body_allowance) counts from it.
+    body_since: u64,
     /// IoState::unparsed as its job last set it: a look locks to clear it only if set.
     unparsed: bool,
     /// It ran a request, so its next head is not its first (the drain ends it mid-head).
@@ -106,6 +111,7 @@ impl InlineConn {
             buf: vec![0; HEAD_MAX].into_boxed_slice(),
             len: 0,
             pending: None,
+            body_since: 0,
             unparsed: false,
             served: false,
             after_request: false,
@@ -332,10 +338,14 @@ impl InlineConn {
     }
 
     /// `head`'s request once its body is whole, waiting on the socket up to BODY_READ_TIMEOUT
-    /// from the head (`fresh`) or the last bytes. A body past the buffer grows it, doubling, for
-    /// this request alone; `room` counts only once the app is to run.
+    /// from the head (`fresh`) or the last bytes, and no longer than the body's allowance from
+    /// the head, as hyper's forwarder. A body past the buffer grows it, doubling, for this
+    /// request alone; `room` counts only once the app is to run.
     fn read_body(&mut self, head: Head, room: bool, fresh: bool) -> Next {
         let end = head.len + head.content_length as usize;
+        if fresh {
+            self.body_since = super::now(&self.server);
+        }
         let mut came = fresh;
         while self.len < end {
             if self.len == self.buf.len() {
@@ -345,7 +355,10 @@ impl InlineConn {
                 Got::More => came = true,
                 Got::Nothing => {
                     if came {
-                        self.io.deadline.due_in(&self.server, BODY_READ_TIMEOUT);
+                        let received = self.len.saturating_sub(head.len) as u64;
+                        let idle = super::now(&self.server) + micros(BODY_READ_TIMEOUT);
+                        let allowed = self.body_since + micros(body_allowance(received));
+                        self.io.deadline.set(idle.min(allowed));
                     }
                     self.pending = Some(head);
                     self.parsed();

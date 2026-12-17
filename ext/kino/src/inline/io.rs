@@ -15,7 +15,7 @@ use super::answer::Current;
 use crate::counters::Counted;
 use crate::registry::ServerInner;
 use crate::response::Cut;
-use crate::server::{Held, Peer, StdConn, HEADER_READ_TIMEOUT};
+use crate::server::{Held, Peer, StdConn, HEADER_READ_TIMEOUT, WRITE_TIMEOUT};
 use crate::slot::WorkerSlot;
 
 /// The socket and what its requests share with the threads that may answer them.
@@ -65,6 +65,8 @@ impl Deadline {
 pub(super) struct WriteBuf {
     pub(super) buf: Vec<u8>,
     pub(super) pos: usize,
+    /// Bytes the socket took in all, wrapping: what tells a stalled client from a slow one.
+    took: u64,
 }
 
 /// A larger write buffer is let go once empty, so one big response does not keep its memory.
@@ -95,6 +97,7 @@ impl WriteBuf {
                     Err(e) => return Err(e),
                 }
             };
+            self.took = self.took.wrapping_add(written as u64);
         }
         for part in parts {
             let skip = written.min(part.len());
@@ -109,7 +112,10 @@ impl WriteBuf {
         while self.pos < self.buf.len() {
             match stream.send(&self.buf[self.pos..]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(n) => self.pos += n,
+                Ok(n) => {
+                    self.pos += n;
+                    self.took = self.took.wrapping_add(n as u64);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e),
@@ -181,6 +187,10 @@ pub(super) struct IoState {
     pub(super) dropped: usize,
     /// The request being served, until its answer is written.
     pub(super) current: Option<Current>,
+    /// What the socket had taken (WriteBuf::took) when the ticker first saw an answer waiting at
+    /// that count, and when, on the inline clock: full and still at it WRITE_TIMEOUT on, its
+    /// client is gone.
+    pub(super) stall: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -213,9 +223,10 @@ impl InlineIo {
     /// The ticker's look once the deadline passed (inline::tick): a connection still waiting on
     /// its client is shut down, which wakes its job to close it; its client reads the end. A
     /// request whose answer has not begun past request_timeout gets a 504 and the connection ends
-    /// after it (time_out). One serving a request, or writing out on a worker that stays, waits
-    /// on no client: it is looked at again a header timeout on. On a worker that leaves, a client
-    /// that took nothing more of an answer for a header timeout is cut off, so the worker can go.
+    /// after it (time_out). One serving a request, or writing an answer out, is looked at again a
+    /// header timeout on, or at its write timeout if sooner: a client that took none of the
+    /// answer for WRITE_TIMEOUT is cut off, as hyper's, and on a worker that leaves, one that
+    /// took nothing more for a header timeout is, so the worker can go.
     /// While its worker lives, one whose job holds unparsed bytes or whose client's bytes wait
     /// unread is spared: its thread was only held up.
     pub(super) fn expire(&self, now: u64) {
@@ -230,12 +241,22 @@ impl InlineIo {
         }
         let alive = !slot.life.quarantined();
         if state.current.is_some() || !state.out.sent() {
+            let takes_more = state.writable();
+            let stalled = state.unsent_since(now);
+            // Whatever its worker, a client that took none of an answer for WRITE_TIMEOUT is
+            // gone, as hyper's: an app writing a stream to it finds it gone (ClientGone). Full
+            // now with nothing written since, it was full all along, as only a write fills it.
+            let full_for = |since| !takes_more && now >= since + micros(WRITE_TIMEOUT);
+            let gone = stalled.is_some_and(full_for);
             let leaving = !alive || slot.life.seems_retired();
-            if leaving && state.current.is_none() && !(alive && state.writable()) {
+            if gone || leaving && state.current.is_none() && !(alive && takes_more) {
                 state.ends(slot);
                 state.shutdown();
             } else {
-                self.deadline.set(now + micros(HEADER_READ_TIMEOUT));
+                let look = now + micros(HEADER_READ_TIMEOUT);
+                let write_due = stalled.map(|since| since + micros(WRITE_TIMEOUT));
+                self.deadline
+                    .set(write_due.map_or(look, |due| look.min(due)));
             }
             return;
         }
@@ -397,6 +418,22 @@ impl IoState {
     pub(super) fn flush(&mut self) -> std::io::Result<bool> {
         let stream = self.stream.as_ref().ok_or(ErrorKind::NotConnected)?;
         self.out.flush(stream)
+    }
+
+    /// Since when, on the inline clock, an answer waiting to go out has had nothing more written,
+    /// as the ticker's looks (`now`) see it; None while nothing waits.
+    fn unsent_since(&mut self, now: u64) -> Option<u64> {
+        if self.out.sent() {
+            self.stall = None;
+            return None;
+        }
+        match self.stall {
+            Some((took, since)) if took == self.out.took => Some(since),
+            _ => {
+                self.stall = Some((self.out.took, now));
+                Some(now)
+            }
+        }
     }
 
     /// Its job looks for the next request, steps aside before it, or lets go: no longer answered.
