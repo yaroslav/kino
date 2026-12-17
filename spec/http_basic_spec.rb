@@ -33,6 +33,37 @@ RSpec.describe "HTTP basics" do
     end
   end
 
+  each_mode do |mode|
+    context "with a header spelled with underscores, which shares its dash spelling's env key" do
+      # The HTTP_X_*, HTTP_CONTENT_* and HTTP_TRANSFER_* entries of the env a GET with these
+      # header lines reaches the app with: one "KEY=value" each, sorted.
+      define_method(:env_lines) do |*headers|
+        echo = Ractor.shareable_proc do |env|
+          shown = env.select { |key, _| key.start_with?("HTTP_X_", "HTTP_CONTENT_", "HTTP_TRANSFER_") }
+          [200, {"content-type" => "text/plain"}, [shown.sort.map { |key, value| "#{key}=#{value}" }.join("\n")]]
+        end
+        request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n#{headers.join("\r\n")}\r\n\r\n"
+        with_server(echo, mode: mode) do |_, port|
+          response_body_of(raw_exchange(port, request)).split("\n")
+        end
+      end
+
+      it "keeps the dash spelling's value, whichever comes first" do
+        lines = env_lines("X-Forwarded-For: 203.0.113.9", "X_forwarded_for: 6.6.6.6",
+          "X-Real_IP: 6.6.6.6", "X-Real-IP: 203.0.113.9")
+
+        expect(lines).to eq(["HTTP_X_FORWARDED_FOR=203.0.113.9", "HTTP_X_REAL_IP=203.0.113.9"])
+      end
+
+      it "passes it under that key when alone, but never as a framing or content header" do
+        lines = env_lines("X_Request_Id: abc-123", "Content_Type: text/html",
+          "Content_Length: 5", "Transfer_Encoding: chunked")
+
+        expect(lines).to eq(["HTTP_X_REQUEST_ID=abc-123"])
+      end
+    end
+  end
+
   it "resolves SERVER_NAME and SERVER_PORT per Host header (cached values stay distinct)" do
     echo_host = lambda do |env|
       [200, {"content-type" => "text/plain"}, ["#{env["SERVER_NAME"]}:#{env["SERVER_PORT"]}"]]
